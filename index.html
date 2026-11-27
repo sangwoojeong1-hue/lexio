@@ -379,7 +379,7 @@
    ===================================================================== */
 const CONFIG = {
   APP_NAME: '렉시오',
-  APP_VERSION: 'v1.4',          // 고쳐서 다시 올리면 올려 주세요(대기실·결과 화면에 표시)
+  APP_VERSION: 'v1.5',          // 고쳐서 다시 올리면 올려 주세요(대기실·결과 화면에 표시)
   START_CHIPS: 100,             // 한 사람 시작 칩
   TURN_SECONDS: 20,             // 사람 한 턴 시간. 넘으면 자동 패스(선 차례면 가장 낮은 타일 1장 자동)
   HURRY_SECONDS: 5,             // 남은 시간이 이만큼 이하면 내 차례 표시가 깜빡임
@@ -390,6 +390,8 @@ const CONFIG = {
   CPU_THINK_MS: { MIN: 1800, MAX: 3200 },   // 컴퓨터가 생각하는 시간
   AWAY_THINK_MS: 1500,          // 연결 끊긴 사람 대신 둘 때 기다리는 시간
   ROUND_RESULT_SEC: 9,          // 판 정산표를 보여 주는 시간
+  AUTO_PASS: true,              // 더 높은 패가 남아 있지 않으면(이미 나온 타일 기준) 나머지 모두 자동 패스
+  AUTO_PASS_MS: 1500,           // 자동 패스 뒤 낸 타일을 보여 주는 시간(ms) — 그다음 낸 사람이 새로 시작
   DEAL_MS: 3000,                // 판 시작 때 섞기(약 1초) + 나눠 주기(약 2초) 모션 시간
   TEAM_NAMES: ['청팀', '홍팀'],
   TEAM_COLORS: ['#3a7bd5', '#d0452f'],
@@ -479,6 +481,15 @@ function evaluate(ids){
   if (groups[0][1] === 4)
     return { size: 5, key: FIVE.FOUR * 1000 + rankOfNum(groups[0][0]), name: `포카드 ${groups[0][0]}` };
   return null;
+}
+/* 이미 나온 타일(공개 정보)만으로 볼 때, 이 조합을 이길 수 있는 타일이 남아 있지 않으면 true.
+   예: 싱글 해2 / 해2가 나온 뒤의 달2 / 남은 2가 두 장 미만일 때의 페어 2 …
+   다섯 장 족보는 경우가 너무 많아 따지지 않음(항상 false) */
+function noneCanBeat(ev, played){
+  if (!ev || ev.size === 5) return false;
+  const out = new Set(played), byNum = {};
+  for (let id = 0; id < 60; id++) if (!out.has(id)) (byNum[NUM_OF(id)] = byNum[NUM_OF(id)] || []).push(id);
+  return !Object.values(byNum).some(g => g.length >= ev.size && Math.max(...g.map(strength)) > ev.key);
 }
 function beats(ev, tableEv){ return !!ev && (!tableEv || (ev.size === tableEv.size && ev.key > tableEv.key)); }
 
@@ -616,6 +627,7 @@ function makeEngine(io){
     G.seats.forEach((s, i) => { H[s.id] = deck.slice(i * per, (i + 1) * per).sort(byStrength); s.count = per; });
     const starter = G.round === 1 ? G.seats.findIndex(s => H[s.id].includes(CLOUD3)) : G.lastWinner;
     G.table = null; G.leader = starter; G.passes = []; G.result = null; G.phase = 'play';
+    G.played = []; G.holdUntil = 0; G.autoPass = false;      // 이번 판에 나온 타일(자동 패스 판단용)
     G.dealUntil = io.now() + CONFIG.DEAL_MS;                 // 섞기·나눠 주기 모션이 끝난 뒤부터 첫 차례 시간이 흐름
     G.log = G.round === 1 ? `${seatName(starter)}부터 시작해요 (구름 3)` : `${seatName(starter)}부터 시작해요 (지난 판 1등)`;
     setTurn(starter);
@@ -623,7 +635,7 @@ function makeEngine(io){
   }
   function setTurn(i){
     G.turn = i; G.turnId++;
-    const base = Math.max(io.now(), G.dealUntil || 0);
+    const base = Math.max(io.now(), G.dealUntil || 0, G.holdUntil || 0);
     G.turnEnds = base + CONFIG.TURN_SECONDS * 1000;
     G.cpuAt = isAuto(i) ? base + think(i) : 0;
   }
@@ -633,6 +645,7 @@ function makeEngine(io){
     if (!G || G.phase !== 'play') return { ok: false, reason: '지금은 낼 수 없어요' };
     if (G.turn !== i) return { ok: false, reason: '내 차례가 아니에요' };
     if (io.now() < (G.dealUntil || 0)) return { ok: false, reason: '타일을 나눠 주는 중이에요' };
+    if (io.now() < (G.holdUntil || 0)) return { ok: false, reason: '잠시만요 · 모두 패스 처리 중이에요' };
     const owner = G.seats[i].id, hand = H[owner] || [];
     if (kind === 'pass') {
       if (!G.table) return { ok: false, reason: '선 차례에는 패스할 수 없어요' };
@@ -655,8 +668,17 @@ function makeEngine(io){
     G.seats[i].count = H[owner].length;
     G.table = { tiles: tiles.slice().sort(byStrength), by: i, ev: { size: ev.size, key: ev.key, name: ev.name }, turnId: G.turnId };
     G.leader = i; G.passes = [];
+    G.played = (G.played || []).concat(tiles);
     G.log = `${seatName(i)}이(가) 냈어요 · ${ev.name}`;
     if (!H[owner].length) endRound(i);
+    else if (CONFIG.AUTO_PASS && noneCanBeat(ev, G.played)) {
+      // 더 높은 패가 남아 있지 않음 → 나머지 모두 자동 패스, 잠깐 보여 준 뒤 낸 사람이 새로 시작
+      G.passes = G.seats.map((_, k) => k).filter(k => k !== i);
+      G.autoPass = true;
+      G.holdUntil = io.now() + CONFIG.AUTO_PASS_MS;
+      G.log = `${seatName(i)}이(가) 냈어요 · ${ev.name} → 더 높은 패가 없어 모두 패스`;
+      setTurn(i); commit();
+    }
     else { setTurn(next(i)); commit(); }
     return { ok: true };
   }
@@ -705,6 +727,12 @@ function makeEngine(io){
     const t = io.now();
     if (G.phase === 'play') {
       if (t < (G.dealUntil || 0)) return;                   // 나눠 주는 중
+      if (G.autoPass) {                                      // 자동 패스: 잠깐 보여 준 뒤 판을 비우고 낸 사람이 새로 시작
+        if (t < (G.holdUntil || 0)) return;
+        G.table = null; G.passes = []; G.autoPass = false;
+        G.log = `${seatName(G.turn)}부터 새로 시작`;
+        commit(); return;
+      }
       const i = G.turn;
       if (isAuto(i)) {
         if (!G.cpuAt) { G.cpuAt = t + think(i); commit(); }
@@ -762,6 +790,7 @@ function normGame(g){
   if (!g) return null;
   g.seats = arr(g.seats); g.passes = arr(g.passes); g.teamWins = g.team ? arr(g.teamWins).concat([0, 0]).slice(0, 2) : [0, 0];
   if (g.table) g.table.tiles = arr(g.table.tiles);
+  g.played = arr(g.played);
   if (g.result) { g.result.rows = arr(g.result.rows).map(r => Object.assign(r, { tiles: arr(r.tiles) })); g.result.transfers = arr(g.result.transfers); }
   return g;
 }
@@ -1365,7 +1394,7 @@ function renderGame(){
   const mine = g.seats[me];
   $('meInfo').innerHTML = mine ? `${g.team ? `<span style="color:${CONFIG.TEAM_COLORS[mine.team]}">● ${CONFIG.TEAM_NAMES[mine.team]}</span> · ` : ''}${S.hand.length}장 · 💰${mine.chips}` : '';
   const ev = evaluate([...S.selected]);
-  const ready = !S.dealing && clockNow() >= (g.dealUntil || 0);
+  const ready = !S.dealing && clockNow() >= Math.max(g.dealUntil || 0, g.holdUntil || 0) && !g.autoPass;
   $('playBtn').disabled = !(ready && myTurn && ev && beats(ev, g.table && g.table.ev));
   $('passBtn').disabled = !(ready && myTurn && g.table);
 }
@@ -1405,6 +1434,7 @@ function renderTimer(){
   const me = mySeat(), s = g.seats[g.turn];
   const now = clockNow();
   if (now < (g.dealUntil || 0)) { pill.className = 'turn-pill'; pill.textContent = '패를 섞어 나눠 주는 중…'; return; }
+  if (g.autoPass) { pill.className = 'turn-pill'; pill.textContent = g.turn === me ? '더 높은 패 없음 · 내가 새로 시작' : `더 높은 패 없음 · ${seatLabel(g.turn)}부터 새로 시작`; return; }
   const left = Math.max(0, Math.ceil((g.turnEnds - now) / 1000));
   const auto = s.cpu || s.away;
   pill.className = 'turn-pill' + (g.turn === me ? ' me' : '') + (g.turn === me && left <= CONFIG.HURRY_SECONDS ? ' hurry' : '');
@@ -1605,7 +1635,7 @@ function showRules(){
       <span class="cn">트리플</span><span>같은 숫자 세 장</span>
       <span class="cn">다섯 장</span><span>아래 족보 (4장은 낼 수 없어요)</span>
     </div>
-    <p>앞사람과 <b>같은 장수</b>로 더 높게 내거나 패스해요. 패스해도 다시 차례가 오면 낼 수 있어요. 모두 패스하면 마지막에 낸 사람이 새로 시작(장수 자유).</p>
+    <p>앞사람과 <b>같은 장수</b>로 더 높게 내거나 패스해요. 패스해도 다시 차례가 오면 낼 수 있어요. 모두 패스하면 마지막에 낸 사람이 새로 시작(장수 자유). <b>더 높은 패가 남아 있지 않으면</b>(예: 해 2, 해 2가 이미 나온 뒤의 달 2) 나머지가 자동으로 패스돼요.</p>
     <h3>다섯 장 족보 (약 → 강)</h3>
     <div class="combo-list">
       <span class="cn">스트레이트</span><span>이어지는 숫자 다섯 장 · 맨 위 숫자로 비교</span>
